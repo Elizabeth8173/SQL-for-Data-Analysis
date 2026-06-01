@@ -1,0 +1,203 @@
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch
+
+model_name = "Qwen/Qwen2.5-3B-Instruct"
+
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+model = AutoModelForCausalLM.from_pretrained(
+    model_name,
+    torch_dtype=torch.float16,
+    device_map="auto"
+)
+
+# LoRA configuration
+lora_rank = 64  # Chosen as balance between performance and memory efficiency
+
+# Target key transformer linear layers (attention + MLP blocks)
+target_modules = [
+    "q_proj", "k_proj", "v_proj", "o_proj",  # attention
+    "gate_proj", "up_proj", "down_proj"      # MLP
+]
+
+# Explanation:
+# - These layers contain most of the learned knowledge transformations
+# - Applying LoRA here gives maximum adaptation impact with minimal parameters
+# - Avoids modifying embeddings or layer norms (not necessary for this task)
+
+peft_config = LoraConfig(
+    r=lora_rank,
+    target_modules=target_modules,
+    lora_alpha=16,
+    lora_dropout=0.05,
+    bias="none",
+    task_type="CAUSAL_LM"
+)
+
+model = get_peft_model(model, peft_config)
+model.print_trainable_parameters()
+
+SYSTEM_PROMPT = """
+You are a careful reasoning assistant.
+
+You must solve problems step-by-step, showing your reasoning clearly.
+
+Always follow this format:
+<reasoning>
+Step-by-step explanation
+</reasoning>
+<answer>
+final answer
+</answer>
+
+Example:
+
+User: Count how many "o" are in "room"
+
+Assistant:
+<reasoning>
+r → 0
+o → 1
+o → 2
+m → 2
+Final count is 2
+</reasoning>
+<answer>
+2
+</answer>
+
+Now solve the user's problem carefully using the same approach.
+"""
+def numbering_reward_func(samples, **kwargs):
+    rewards = []
+
+    for sample in samples:
+        text = sample["completion"]
+
+        expected_num = 1
+        reward = 0.0
+
+        for line in text.split("\n"):
+            if line.strip().startswith(str(expected_num)):
+                reward += 0.5
+                expected_num += 1
+            elif any(line.strip().startswith(str(i)) for i in range(1, 20)):
+                reward -= 0.5  # out of order
+            if expected_num > len(sample["word"]) + 1:
+                reward -= 1.0  # too long
+
+        rewards.append(reward)
+
+    return rewards
+``
+
+def spelling_reward_func(samples, **kwargs):
+    rewards = []
+
+    for sample in samples:
+        pred = sample["completion"]
+        true_word = sample["word"]
+
+        pred_letters = "".join([c for c in pred if c.isalpha()])
+        
+        if pred_letters == true_word:
+            rewards.append(2.0)
+            continue
+
+        reward = 0.0
+
+        # length difference penalty
+        length_diff = abs(len(pred_letters) - len(true_word))
+        reward -= 0.5 * length_diff
+
+        # per-character comparison
+        for p, t in zip(pred_letters, true_word):
+            if p != t:
+                reward -= 0.5
+
+        # extra letters
+        if len(pred_letters) > len(true_word):
+            reward -= 1.0 * (len(pred_letters) - len(true_word))
+
+        # missing letters
+        if len(pred_letters) < len(true_word):
+            reward -= 0.5 * (len(true_word) - len(pred_letters))
+
+        rewards.append(reward)
+
+    return rewards
+
+def counting_reward_func(samples, **kwargs):
+    res = []
+
+    for sample in samples:
+        word = sample["word"]
+        text = sample["completion"]
+
+        count = 0
+        reward = 0.0
+
+        lines = text.split("\n")
+
+        for i, line in enumerate(lines):
+            if i >= len(word):
+                break
+
+            if word[i] in line:
+                count += 1
+
+            if str(count) in line:
+                reward += 1.0
+            else:
+                reward -= 1.0
+
+        # normalize
+        res.append(reward / (len(word) + 1))
+
+    return res
+
+import re
+
+def format_reward_func(samples, **kwargs):
+    rewards = []
+
+    for sample in samples:
+        text = sample["completion"]
+
+        reward = 0.0
+
+        if "<reasoning>" in text and "</reasoning>" in text:
+            reward += 0.5
+
+        if "<answer>" in text and "</answer>" in text:
+            reward += 0.5
+
+        # extract answer
+        match = re.search(r"<answer>(.*?)</answer>", text, re.DOTALL)
+
+        if match:
+            answer = match.group(1).strip()
+            if answer.isdigit():
+                reward += 0.5
+
+        rewards.append(reward)
+
+    return rewards
+
+def correct_answer_reward_func(samples, **kwargs):
+    return [
+        2.0 if str(sample["label"]) in sample["completion"] else -1.0
+        for sample in samples
+    ]
+
+COMMON_GRPO_TRAINING_PARAMS = dict(
+    learning_rate=1e-5,
+    beta=1e-4,
+    per_device_train_batch_size=16,
+    num_generations=4,
+    gradient_accumulation_steps=1,
+)
+
+question = "What is the capital of the Philippines?"
+compare_old_and_new_model(question)
